@@ -22,6 +22,16 @@ let ready=false;
 let loadingTimer=null;
 let replacing=false;
 const patched=new WeakSet();
+let bare=null;
+let lastUrl="";
+let vizOn=false;
+const media={el:null,artKey:"",loop:0};
+const hookedDocs=new WeakSet();
+const trackedEls=new WeakSet();
+const handlers=new WeakMap();
+const graphs=new WeakMap();
+const contexts=new WeakMap();
+const srcGet=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,"currentSrc").get;
 function send(data){
 try{parent.postMessage(Object.assign({cripWeb:1},data),"*")}catch(e){}
 }
@@ -41,8 +51,199 @@ try{return Reflect.apply(original,this,arguments)}finally{replacing=false}
 };
 }catch(e){}
 }
+function bareClient(){
+if(!bare)bare=new BareMux.BareClient("/baremux/worker.js");
+return bare;
+}
+function audible(el){
+try{return !el.muted&&el.volume>0}catch(e){return false}
+}
+function docAlive(el){
+try{return !!(el&&el.ownerDocument&&el.ownerDocument.defaultView)}catch(e){return false}
+}
+function pickArt(list){
+let best="",bestW=-1;
+for(let i=0;i<list.length;i++){
+const a=list[i];
+if(!a||!a.src)continue;
+let w=0;
+String(a.sizes||"").split(/\s+/).forEach(x=>{const m=/^(\d+)x\d+$/i.exec(x);if(m)w=Math.max(w,+m[1])});
+if(w>=256&&(bestW<256||w<bestW)){best=a.src;bestW=w}
+else if(bestW<256&&w>bestW){best=a.src;bestW=w}
+}
+return best;
+}
+function siteName(){
+try{return new URL(lastUrl).hostname.replace(/^www\./,"")}catch(e){return ""}
+}
+function report(){
+const el=media.el;
+if(!el||!docAlive(el))return;
+const doc=el.ownerDocument;
+let title="",artist="",art="";
+try{
+const m=doc.defaultView.navigator.mediaSession.metadata;
+if(m){title=m.title||"";artist=m.artist||"";art=m.artwork&&m.artwork.length?pickArt(m.artwork):""}
+}catch(e){}
+if(!title){try{title=frame.frame.contentDocument.title||""}catch(e){}}
+if(!artist)artist=siteName();
+const store=handlers.get(doc);
+send({type:"media",playing:!el.paused&&!el.ended&&audible(el),cur:el.currentTime||0,dur:el.duration,title:String(title).slice(0,200),artist:String(artist).slice(0,200),art:String(art),next:!!(store&&store.nexttrack)});
+if(art!==media.artKey){
+media.artKey=art;
+if(art)fetchArt(art,doc);
+}
+}
+async function fetchArt(key,doc){
+try{
+let u=new URL(key,lastUrl||undefined);
+const prefix=location.origin+"/scramjet/";
+if(u.href.startsWith(prefix))u=new URL(decodeURIComponent(u.href.slice(prefix.length)));
+else if(u.origin===location.origin)u=new URL(u.pathname+u.search,lastUrl);
+if(!/^https?:$/.test(u.protocol))return;
+const res=await bareClient().fetch(u.href);
+if(!res.ok)return;
+const blob=await res.blob();
+if(!/^image\//i.test(blob.type)||blob.size>5e6)return;
+if(media.artKey===key)send({type:"art",key,blob});
+}catch(e){}
+}
+function onMedia(el,type){
+if((type==="play"||type==="playing"||type==="volumechange")&&!el.paused&&audible(el)&&media.el!==el){
+media.el=el;
+media.artKey="";
+}
+if(el!==media.el)return;
+report();
+if(type==="play"||type==="playing"||type==="volumechange")kickFreq();
+}
+function track(el){
+if(!el||trackedEls.has(el))return;
+trackedEls.add(el);
+["play","playing","pause","ended","timeupdate","durationchange","loadedmetadata","emptied","volumechange"].forEach(t=>listen.call(el,t,()=>onMedia(el,t)));
+}
+function hookDoc(win){
+let doc;
+try{doc=win.document}catch(e){return}
+if(!doc||hookedDocs.has(doc))return;
+hookedDocs.add(doc);
+const pick=e=>{const t=e.target;if(t&&/^(AUDIO|VIDEO)$/.test(t.nodeName))track(t)};
+try{listen.call(doc,"play",pick,true);listen.call(doc,"playing",pick,true)}catch(e){}
+try{
+const proto=win.HTMLMediaElement.prototype;
+const play=proto.play;
+proto.play=function(){
+try{track(this)}catch(e){}
+return Reflect.apply(play,this,arguments);
+};
+}catch(e){}
+try{
+const ms=win.navigator.mediaSession;
+if(ms&&typeof ms.setActionHandler==="function"){
+const set=ms.setActionHandler;
+const store={};
+handlers.set(doc,store);
+ms.setActionHandler=function(action,fn){
+store[action]=fn;
+return Reflect.apply(set,this,arguments);
+};
+}
+}catch(e){}
+try{doc.querySelectorAll("audio,video").forEach(el=>{track(el);if(!el.paused)onMedia(el,"play")})}catch(e){}
+}
+function scan(win,depth){
+if(!win||depth>4)return;
+hookDoc(win);
+let n=0;
+try{n=win.frames.length}catch(e){return}
+for(let i=0;i<n;i++){try{scan(win.frames[i],depth+1)}catch(e){}}
+}
+function watch(){
+if(!frame)return;
+try{scan(frame.frame.contentWindow,0)}catch(e){}
+if(media.el&&!docAlive(media.el)){
+media.el=null;
+media.artKey="";
+send({type:"media",gone:true});
+}
+}
+function ensureGraph(el){
+if(graphs.has(el))return graphs.get(el);
+const doc=el.ownerDocument;
+let src="";
+try{src=String(srcGet.call(el)||"")}catch(e){return null}
+if(!(src.startsWith(location.origin+"/")||src.startsWith("blob:"+location.origin+"/")||src.startsWith("data:")))return null;
+let ctx=contexts.get(doc);
+if(!ctx){
+try{
+const C=doc.defaultView.AudioContext||doc.defaultView.webkitAudioContext;
+if(!C)return null;
+ctx=new C();
+contexts.set(doc,ctx);
+}catch(e){return null}
+}
+if(ctx.state!=="running"){
+try{ctx.resume().catch(()=>{})}catch(e){}
+return null;
+}
+try{
+const node=ctx.createMediaElementSource(el);
+const an=ctx.createAnalyser();
+an.fftSize=256;
+an.smoothingTimeConstant=.72;
+node.connect(an);
+an.connect(ctx.destination);
+const g={an,buf:new Uint8Array(an.frequencyBinCount)};
+graphs.set(el,g);
+return g;
+}catch(e){
+graphs.set(el,null);
+return null;
+}
+}
+function freqLoop(){
+const el=media.el;
+if(!vizOn||!el||el.paused||el.ended||!audible(el)||!docAlive(el)){media.loop=0;return}
+const g=ensureGraph(el);
+if(g){
+g.an.getByteFrequencyData(g.buf);
+send({type:"freq",data:g.buf.slice()});
+}
+media.loop=setTimeout(freqLoop,40);
+}
+function kickFreq(){
+if(!media.loop&&vizOn)media.loop=setTimeout(freqLoop,0);
+}
+function control(d){
+const el=media.el;
+if(!el||!docAlive(el))return;
+const store=handlers.get(el.ownerDocument)||{};
+const call=(name)=>{const fn=store[name];if(typeof fn!=="function")return false;try{fn({action:name})}catch(e){}return true};
+if(d.action==="toggle"){
+if(el.paused||el.ended){const r=el.play();if(r&&r.catch)r.catch(()=>{})}
+else el.pause();
+}else if(d.action==="pause"){
+el.pause();
+}else if(d.action==="next"){
+call("nexttrack");
+}else if(d.action==="prev"){
+if((el.currentTime||0)>3||!call("previoustrack"))el.currentTime=0;
+}else if(d.action==="seek"){
+const f=Number(d.pos);
+if(isFinite(el.duration)&&el.duration>0&&f>=0&&f<=1)el.currentTime=f*el.duration;
+}
+}
 function run(d){
 if(d.id)send({type:"ack",id:d.id});
+if(d.type==="viz"){
+vizOn=!!d.on;
+kickFreq();
+return;
+}
+if(d.type==="media"){
+try{control(d)}catch(e){}
+return;
+}
 try{
 if(d.type==="go"&&typeof d.url==="string")frame.go(d.url);
 else if(d.type==="reload"){if(isBlank())return;frame.reload()}
@@ -52,7 +253,7 @@ send({type:"error",message:String(err&&err.message||err)});
 }
 }
 async function warmUp(){
-const client=new BareMux.BareClient("/baremux/worker.js");
+const client=bareClient();
 for(let i=0;i<40;i++){
 try{
 await client.fetch(location.origin+"/favicon.ico");
@@ -78,11 +279,14 @@ frame=scramjet.createFrame();
 frame.frame.setAttribute("allow","fullscreen; autoplay; clipboard-read; clipboard-write; encrypted-media; picture-in-picture");
 document.body.appendChild(frame.frame);
 frame.addEventListener("urlchange",e=>{
-send({type:"url",url:String(e.url),replace:replacing});
+lastUrl=String(e.url);
+send({type:"url",url:lastUrl,replace:replacing});
 patchHistory();
+watch();
 });
 frame.frame.addEventListener("load",()=>{
 clearTimeout(loadingTimer);
+watch();
 if(isBlank())return;
 send({type:"load"});
 try{
@@ -93,6 +297,7 @@ loadingTimer=setTimeout(()=>send({type:"load"}),30000);
 });
 }catch(e){}
 });
+setInterval(watch,250);
 ready=true;
 send({type:"ready"});
 }catch(err){
