@@ -1,5 +1,9 @@
 .dockerignore
 Dockerfile
+.git
+.github
+node_modules
+src/local-test.js
 .eslintignore
 .eslintrc.json
 .gitignore
@@ -9,4 +13,3 @@ Dockerfile
 LICENSE
 README.md
 replit.nix
-.github/
