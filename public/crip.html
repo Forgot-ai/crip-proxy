@@ -9,7 +9,8 @@
 <script src="/register-sw.js"></script>
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#fff}
-iframe{display:block;width:100%;height:100%;border:0;background:#fff}
+iframe{position:absolute;inset:0;display:block;width:100%;height:100%;border:0;background:#fff;visibility:hidden}
+iframe.on{visibility:visible}
 </style>
 </head>
 <body>
@@ -17,13 +18,14 @@ iframe{display:block;width:100%;height:100%;border:0;background:#fff}
 "use strict";
 (function(){
 const listen=EventTarget.prototype.addEventListener;
-let frame=null;
+let scramjet=null;
 let ready=false;
-let loadingTimer=null;
-let replacing=false;
+let shown="";
+const tabs=new Map();
+const docTab=new WeakMap();
+let lastOpen={url:"",at:0};
 const patched=new WeakSet();
 let bare=null;
-let lastUrl="";
 let vizOn=false;
 const media={el:null,artKey:"",loop:0};
 const hookedDocs=new WeakSet();
@@ -40,21 +42,96 @@ const freqTmp=new Uint8Array(128);
 function send(data){
 try{parent.postMessage(Object.assign({cripWeb:1},data),"*")}catch(e){}
 }
-function isBlank(){
-const src=frame.frame.getAttribute("src")||"";
+function isBlank(rec){
+const src=rec.sf.frame.getAttribute("src")||"";
 return !src||src==="about:blank";
 }
-function patchHistory(){
+function patchHistory(rec){
 try{
-const proto=frame.frame.contentWindow.History.prototype;
+const proto=rec.sf.frame.contentWindow.History.prototype;
 if(patched.has(proto))return;
 patched.add(proto);
 const original=proto.replaceState;
 proto.replaceState=function(){
-replacing=true;
-try{return Reflect.apply(original,this,arguments)}finally{replacing=false}
+rec.replacing=true;
+try{return Reflect.apply(original,this,arguments)}finally{rec.replacing=false}
 };
 }catch(e){}
+}
+function fromServer(href){
+const prefix=location.origin+"/scramjet/";
+href=String(href);
+if(!href.startsWith(prefix))return href;
+try{return decodeURIComponent(href.slice(prefix.length))}catch(e){return ""}
+}
+function realUrl(href,base){
+if(!href)return "";
+let u;
+try{u=new URL(fromServer(href),base||undefined)}catch(e){return ""}
+if(u.origin===location.origin){
+if(!base)return "";
+try{u=new URL(u.pathname+u.search+u.hash,base)}catch(e){return ""}
+}
+return /^https?:$/.test(u.protocol)?u.href:"";
+}
+function pageUrl(win){
+try{return fromServer(win.location.href)}catch(e){return ""}
+}
+function activeUser(win){
+try{const ua=win.navigator.userActivation;return !ua||ua.isActive}catch(e){return false}
+}
+function tabOf(doc){
+const id=docTab.get(doc);
+return id==null?null:tabs.get(id)||null;
+}
+function showTab(id){
+shown=id;
+tabs.forEach((rec,key)=>rec.sf.frame.classList.toggle("on",key===id));
+}
+function makeTab(id){
+const sf=scramjet.createFrame();
+const el=sf.frame;
+const rec={id,sf,lastUrl:"",title:"",replacing:false,loadingTimer:null};
+el.setAttribute("allow","fullscreen; autoplay; clipboard-read; clipboard-write; encrypted-media; picture-in-picture");
+if(!shown)shown=id;
+el.classList.toggle("on",shown===id);
+tabs.set(id,rec);
+document.body.appendChild(el);
+sf.addEventListener("urlchange",e=>{
+rec.lastUrl=String(e.url);
+send({type:"url",tab:id,url:rec.lastUrl,replace:rec.replacing});
+patchHistory(rec);
+watch();
+});
+el.addEventListener("load",()=>{
+clearTimeout(rec.loadingTimer);
+watch();
+if(isBlank(rec))return;
+send({type:"load",tab:id});
+try{
+listen.call(el.contentWindow,"beforeunload",()=>{
+send({type:"loading",tab:id});
+clearTimeout(rec.loadingTimer);
+rec.loadingTimer=setTimeout(()=>send({type:"load",tab:id}),30000);
+});
+}catch(e){}
+});
+return rec;
+}
+function closeTab(id){
+const rec=tabs.get(id);
+if(!rec)return;
+clearTimeout(rec.loadingTimer);
+tabs.delete(id);
+if(shown===id)shown="";
+try{rec.sf.frame.remove()}catch(e){}
+watch();
+}
+function openTab(url,background,tab){
+const now=Date.now();
+if(url===lastOpen.url&&now-lastOpen.at<1000)return;
+lastOpen={url,at:now};
+send({type:"newtab",tab,url,background:!!background});
 }
 function bareClient(){
 if(!bare)bare=new BareMux.BareClient("/baremux/worker.js");
@@ -78,8 +155,8 @@ else if(bestW<256&&w>bestW){best=a.src;bestW=w}
 }
 return best;
 }
-function siteName(){
-try{return new URL(lastUrl).hostname.replace(/^www\./,"")}catch(e){return ""}
+function siteName(rec){
+try{return new URL(rec.lastUrl).hostname.replace(/^www\./,"")}catch(e){return ""}
 }
 function report(){
 const el=media.el;
@@ -90,23 +167,21 @@ try{
 const m=doc.defaultView.navigator.mediaSession.metadata;
 if(m){title=m.title||"";artist=m.artist||"";art=m.artwork&&m.artwork.length?pickArt(m.artwork):""}
 }catch(e){}
-if(!title){try{title=frame.frame.contentDocument.title||""}catch(e){}}
-if(!artist)artist=siteName();
+const rec=tabOf(doc);
+if(!title&&rec){try{title=rec.sf.frame.contentDocument.title||""}catch(e){}}
+if(!artist&&rec)artist=siteName(rec);
 const store=handlers.get(doc);
-send({type:"media",playing:!el.paused&&!el.ended&&audible(el),cur:el.currentTime||0,dur:el.duration,title:String(title).slice(0,200),artist:String(artist).slice(0,200),art:String(art),next:!!(store&&store.nexttrack)});
+send({type:"media",tab:rec?rec.id:"",playing:!el.paused&&!el.ended&&audible(el),cur:el.currentTime||0,dur:el.duration,title:String(title).slice(0,200),artist:String(artist).slice(0,200),art:String(art),next:!!(store&&store.nexttrack)});
 if(art!==media.artKey){
 media.artKey=art;
-if(art)fetchArt(art,doc);
+if(art)fetchArt(art,rec?rec.lastUrl:"");
 }
 }
-async function fetchArt(key,doc){
+async function fetchArt(key,base){
 try{
-let u=new URL(key,lastUrl||undefined);
-const prefix=location.origin+"/scramjet/";
-if(u.href.startsWith(prefix))u=new URL(decodeURIComponent(u.href.slice(prefix.length)));
-else if(u.origin===location.origin)u=new URL(u.pathname+u.search,lastUrl);
-if(!/^https?:$/.test(u.protocol))return;
-const res=await bareClient().fetch(u.href);
+const url=realUrl(key,base);
+if(!url)return;
+const res=await bareClient().fetch(url);
 if(!res.ok)return;
 const blob=await res.blob();
 if(!/^image\//i.test(blob.type)||blob.size>5e6)return;
@@ -127,11 +202,35 @@ if(!el||trackedEls.has(el))return;
 trackedEls.add(el);
 ["play","playing","pause","ended","timeupdate","durationchange","loadedmetadata","emptied","volumechange"].forEach(t=>listen.call(el,t,()=>onMedia(el,t)));
 }
-function hookDoc(win){
+function hookDoc(win,tab){
 let doc;
 try{doc=win.document}catch(e){return}
 if(!doc||hookedDocs.has(doc))return;
 hookedDocs.add(doc);
+docTab.set(doc,tab);
+try{
+const onLink=e=>{
+const t=e.target;
+const a=t&&t.closest?t.closest("a[href]"):null;
+if(!a)return;
+const middle=e.type==="auxclick"&&e.button===1;
+if(e.type==="auxclick"&&!middle)return;
+if(e.type==="click"&&e.button!==0)return;
+const mod=e.type==="click"&&(e.ctrlKey||e.metaKey);
+const blank=e.type==="click"&&String(a.getAttribute("target")||"").toLowerCase()==="_blank";
+if(!middle&&!mod&&!blank)return;
+const url=realUrl(a.href,pageUrl(win));
+if(!url)return;
+e.preventDefault();
+if(e.isTrusted||activeUser(win))openTab(url,middle||mod,tab);
+};
+listen.call(doc,"click",onLink,true);
+listen.call(doc,"auxclick",onLink,true);
+win.open=function(url){
+try{const u=realUrl(String(url==null?"":url),pageUrl(win));if(u&&activeUser(win))openTab(u,false,tab)}catch(e){}
+return null;
+};
+}catch(e){}
 const entry={doc,lists:[doc.getElementsByTagName("video"),doc.getElementsByTagName("audio")],roots:[]};
 liveDocs.push(entry);
 const pick=e=>{const t=e.target;if(t&&/^(AUDIO|VIDEO)$/.test(t.nodeName))track(t)};
@@ -185,12 +284,12 @@ return Reflect.apply(set,this,arguments);
 }catch(e){}
 try{doc.querySelectorAll("audio,video").forEach(el=>{track(el);if(!el.paused)onMedia(el,"play")})}catch(e){}
 }
-function scan(win,depth){
+function scan(win,depth,tab){
 if(!win||depth>4)return;
-hookDoc(win);
+hookDoc(win,tab);
 let n=0;
 try{n=win.frames.length}catch(e){return}
-for(let i=0;i<n;i++){try{scan(win.frames[i],depth+1)}catch(e){}}
+for(let i=0;i<n;i++){try{scan(win.frames[i],depth+1,tab)}catch(e){}}
 }
 function sweep(){
 const busy=()=>!!(media.el&&docAlive(media.el)&&!media.el.paused&&!media.el.ended&&audible(media.el));
@@ -208,8 +307,13 @@ d.roots.forEach(root=>root.querySelectorAll("video,audio").forEach(check));
 }
 }
 function watch(){
-if(!frame)return;
-try{scan(frame.frame.contentWindow,0)}catch(e){}
+if(!scramjet)return;
+tabs.forEach(rec=>{
+try{scan(rec.sf.frame.contentWindow,0,rec.id)}catch(e){}
+let title="";
+try{title=String(rec.sf.frame.contentDocument.title||"").slice(0,200)}catch(e){}
+if(title!==rec.title){rec.title=title;send({type:"title",tab:rec.id,title})}
+});
 sweep();
 if(media.el&&!docAlive(media.el)){
 media.el=null;
@@ -292,7 +396,10 @@ let got=false;
 const an=capture(el);
 if(an){mergeFreq(an);got=true}
 const seen=new Set();
-[el.ownerDocument,frame&&frame.frame.contentDocument].forEach(doc=>{
+const rec=tabOf(el.ownerDocument);
+let top=null;
+try{top=rec?rec.sf.frame.contentDocument:null}catch(e){}
+[el.ownerDocument,top].forEach(doc=>{
 if(!doc||seen.has(doc))return;
 seen.add(doc);
 (taps.get(doc)||[]).forEach(t=>{if(t.context.state==="running"){mergeFreq(t);got=true}});
@@ -333,12 +440,14 @@ if(d.type==="media"){
 try{control(d)}catch(e){}
 return;
 }
+const id=d.tab==null?"0":String(d.tab);
 try{
-if(d.type==="go"&&typeof d.url==="string")frame.go(d.url);
-else if(d.type==="reload"){if(isBlank())return;frame.reload()}
-else if(d.type==="blank")frame.frame.setAttribute("src","about:blank");
+if(d.type==="go"&&typeof d.url==="string")(tabs.get(id)||makeTab(id)).sf.go(d.url);
+else if(d.type==="reload"){const rec=tabs.get(id);if(rec&&!isBlank(rec))rec.sf.reload()}
+else if(d.type==="close"||d.type==="blank")closeTab(id);
+else if(d.type==="show")showTab(id);
 }catch(err){
-send({type:"error",message:String(err&&err.message||err)});
+send({type:"error",tab:id,message:String(err&&err.message||err)});
 }
 }
 async function warmUp(){
@@ -356,7 +465,7 @@ await new Promise(r=>setTimeout(r,250));
 async function boot(){
 try{
 const {ScramjetController}=$scramjetLoadController();
-const scramjet=new ScramjetController({files:{wasm:"/scram/scramjet.wasm.wasm",all:"/scram/scramjet.all.js",sync:"/scram/scramjet.sync.js"},flags:{sourcemaps:false}});
+scramjet=new ScramjetController({files:{wasm:"/scram/scramjet.wasm.wasm",all:"/scram/scramjet.all.js",sync:"/scram/scramjet.sync.js"},flags:{sourcemaps:false}});
 await scramjet.init();
 await registerSW();
 await navigator.serviceWorker.ready;
@@ -364,28 +473,6 @@ const connection=new BareMux.BareMuxConnection("/baremux/worker.js");
 const wispUrl=(location.protocol==="https:"?"wss":"ws")+"://"+location.host+"/wisp/";
 if((await connection.getTransport())!=="/libcurl/index.mjs")await connection.setTransport("/libcurl/index.mjs",[{websocket:wispUrl}]);
 await warmUp();
-frame=scramjet.createFrame();
-frame.frame.setAttribute("allow","fullscreen; autoplay; clipboard-read; clipboard-write; encrypted-media; picture-in-picture");
-document.body.appendChild(frame.frame);
-frame.addEventListener("urlchange",e=>{
-lastUrl=String(e.url);
-send({type:"url",url:lastUrl,replace:replacing});
-patchHistory();
-watch();
-});
-frame.frame.addEventListener("load",()=>{
-clearTimeout(loadingTimer);
-watch();
-if(isBlank())return;
-send({type:"load"});
-try{
-listen.call(frame.frame.contentWindow,"beforeunload",()=>{
-send({type:"loading"});
-clearTimeout(loadingTimer);
-loadingTimer=setTimeout(()=>send({type:"load"}),30000);
-});
-}catch(e){}
-});
 setInterval(watch,250);
 ready=true;
 send({type:"ready"});
