@@ -29,9 +29,14 @@ const media={el:null,artKey:"",loop:0};
 const hookedDocs=new WeakSet();
 const trackedEls=new WeakSet();
 const handlers=new WeakMap();
-const graphs=new WeakMap();
 const contexts=new WeakMap();
-const srcGet=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,"currentSrc").get;
+const captures=new WeakMap();
+const own=new WeakSet();
+const taps=new WeakMap();
+const tapOf=new WeakMap();
+const liveDocs=[];
+const freqBuf=new Uint8Array(128);
+const freqTmp=new Uint8Array(128);
 function send(data){
 try{parent.postMessage(Object.assign({cripWeb:1},data),"*")}catch(e){}
 }
@@ -127,8 +132,37 @@ let doc;
 try{doc=win.document}catch(e){return}
 if(!doc||hookedDocs.has(doc))return;
 hookedDocs.add(doc);
+const entry={doc,lists:[doc.getElementsByTagName("video"),doc.getElementsByTagName("audio")],roots:[]};
+liveDocs.push(entry);
 const pick=e=>{const t=e.target;if(t&&/^(AUDIO|VIDEO)$/.test(t.nodeName))track(t)};
 try{listen.call(doc,"play",pick,true);listen.call(doc,"playing",pick,true)}catch(e){}
+try{
+const wake=()=>{if(vizOn)ensureCtx(doc)};
+listen.call(doc,"pointerdown",wake,true);
+listen.call(doc,"keydown",wake,true);
+}catch(e){}
+try{
+const proto=win.Element.prototype;
+const attach=proto.attachShadow;
+proto.attachShadow=function(){
+const root=Reflect.apply(attach,this,arguments);
+try{
+if(entry.roots.length<300)entry.roots.push(root);
+listen.call(root,"play",pick,true);
+listen.call(root,"playing",pick,true);
+}catch(e){}
+return root;
+};
+}catch(e){}
+try{
+const proto=win.AudioNode.prototype;
+const connect=proto.connect;
+proto.connect=function(dest){
+const r=Reflect.apply(connect,this,arguments);
+try{if(dest&&!own.has(this)&&this.context&&dest===this.context.destination)tap(doc,this,connect)}catch(e){}
+return r;
+};
+}catch(e){}
 try{
 const proto=win.HTMLMediaElement.prototype;
 const play=proto.play;
@@ -158,57 +192,112 @@ let n=0;
 try{n=win.frames.length}catch(e){return}
 for(let i=0;i<n;i++){try{scan(win.frames[i],depth+1)}catch(e){}}
 }
+function sweep(){
+const busy=()=>!!(media.el&&docAlive(media.el)&&!media.el.paused&&!media.el.ended&&audible(media.el));
+const check=el=>{
+track(el);
+if(el!==media.el&&!el.paused&&!el.ended&&audible(el)&&!busy())onMedia(el,"play");
+};
+for(let i=liveDocs.length-1;i>=0;i--){
+const d=liveDocs[i];
+if(!d.doc.defaultView){liveDocs.splice(i,1);continue}
+try{
+d.lists.forEach(list=>{for(let k=0;k<list.length;k++)check(list[k])});
+d.roots.forEach(root=>root.querySelectorAll("video,audio").forEach(check));
+}catch(e){}
+}
+}
 function watch(){
 if(!frame)return;
 try{scan(frame.frame.contentWindow,0)}catch(e){}
+sweep();
 if(media.el&&!docAlive(media.el)){
 media.el=null;
 media.artKey="";
 send({type:"media",gone:true});
 }
 }
-function ensureGraph(el){
-if(graphs.has(el))return graphs.get(el);
-const doc=el.ownerDocument;
-let src="";
-try{src=String(srcGet.call(el)||"")}catch(e){return null}
-if(!(src.startsWith(location.origin+"/")||src.startsWith("blob:"+location.origin+"/")||src.startsWith("data:")))return null;
+function ensureCtx(doc){
 let ctx=contexts.get(doc);
 if(!ctx){
 try{
-const C=doc.defaultView.AudioContext||doc.defaultView.webkitAudioContext;
+const win=doc.defaultView;
+const C=win&&(win.AudioContext||win.webkitAudioContext);
 if(!C)return null;
 ctx=new C();
 contexts.set(doc,ctx);
 }catch(e){return null}
 }
-if(ctx.state!=="running"){
-try{ctx.resume().catch(()=>{})}catch(e){}
-return null;
+if(ctx.state==="suspended"){try{const r=ctx.resume();if(r&&r.catch)r.catch(()=>{})}catch(e){}}
+return ctx;
 }
-try{
-const node=ctx.createMediaElementSource(el);
+function newAnalyser(ctx){
 const an=ctx.createAnalyser();
 an.fftSize=256;
 an.smoothingTimeConstant=.72;
-node.connect(an);
-an.connect(ctx.destination);
-const g={an,buf:new Uint8Array(an.frequencyBinCount)};
-graphs.set(el,g);
-return g;
-}catch(e){
-graphs.set(el,null);
-return null;
+own.add(an);
+return an;
 }
+function capture(el){
+const doc=el.ownerDocument;
+const ctx=ensureCtx(doc);
+if(!ctx||ctx.state!=="running")return null;
+let c=captures.get(el);
+const now=Date.now();
+if(c&&!c.stream&&now-c.failedAt<1500)return null;
+if(!c||!c.stream){
+let stream=null;
+try{stream=el.captureStream()}catch(e){}
+if(!stream){captures.set(el,{stream:null,failedAt:now});return null}
+c={stream,an:newAnalyser(ctx),track:null,node:null,failedAt:0};
+captures.set(el,c);
+}
+try{c.stream.getVideoTracks().forEach(v=>{if(v.readyState==="live")v.stop()})}catch(e){}
+const track=c.stream.getAudioTracks().find(t=>t.readyState==="live")||null;
+if(track!==c.track){
+if(c.node){try{c.node.disconnect()}catch(e){}c.node=null}
+c.track=track;
+if(track){
+try{
+const node=ctx.createMediaStreamSource(new doc.defaultView.MediaStream([track]));
+own.add(node);
+node.connect(c.an);
+c.node=node;
+}catch(e){c.node=null}
+}
+}
+return c.node?c.an:null;
+}
+function tap(doc,node,connect){
+const ctx=node.context;
+let an=tapOf.get(ctx);
+if(!an){
+an=newAnalyser(ctx);
+tapOf.set(ctx,an);
+let list=taps.get(doc);
+if(!list){list=[];taps.set(doc,list)}
+list.push(an);
+}
+Reflect.apply(connect,node,[an]);
+}
+function mergeFreq(an){
+an.getByteFrequencyData(freqTmp);
+for(let i=0;i<freqBuf.length;i++)if(freqTmp[i]>freqBuf[i])freqBuf[i]=freqTmp[i];
 }
 function freqLoop(){
 const el=media.el;
 if(!vizOn||!el||el.paused||el.ended||!audible(el)||!docAlive(el)){media.loop=0;return}
-const g=ensureGraph(el);
-if(g){
-g.an.getByteFrequencyData(g.buf);
-send({type:"freq",data:g.buf.slice()});
-}
+freqBuf.fill(0);
+let got=false;
+const an=capture(el);
+if(an){mergeFreq(an);got=true}
+const seen=new Set();
+[el.ownerDocument,frame&&frame.frame.contentDocument].forEach(doc=>{
+if(!doc||seen.has(doc))return;
+seen.add(doc);
+(taps.get(doc)||[]).forEach(t=>{if(t.context.state==="running"){mergeFreq(t);got=true}});
+});
+if(got)send({type:"freq",data:freqBuf.slice()});
 media.loop=setTimeout(freqLoop,40);
 }
 function kickFreq(){
